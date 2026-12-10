@@ -247,7 +247,7 @@ skipIfNoCredentials('XrayClient - Integration Tests (Real API)', () => {
       console.log(`  Updating test run ${testRunId} to PASS`);
 
       // Update the status
-      const result = await client.updateTestRunStatus(testRunId, 'PASS');
+      const result = await client.updateTestRunStatus(testRunId, 'PASSED');
 
       expect(result).toBeDefined();
       console.log(`  Test run status updated: ${result}`);
@@ -257,7 +257,7 @@ skipIfNoCredentials('XrayClient - Integration Tests (Real API)', () => {
       const updatedRun = updated.testRuns.results.find((r: any) => r.id === testRunId);
 
       expect(updatedRun).toBeDefined();
-      expect(updatedRun.status.name).toBe('PASS');
+      expect(updatedRun.status.name).toBe('PASSED');
     }, 30000);
 
     it('should search test executions by JQL', async () => {
@@ -348,14 +348,14 @@ skipIfNoCredentials('XrayClient - Integration Tests (Real API)', () => {
 
       // 5. Update test run status to PASS
       console.log('  5. Updating test run to PASS...');
-      await client.updateTestRunStatus(testRunId, 'PASS');
+      await client.updateTestRunStatus(testRunId, 'PASSED');
       console.log(`     Status: PASS`);
 
       // 6. Verify final status
       console.log('  6. Verifying final status...');
       const final = await client.getTestExecution(execution.key);
       const finalRun = final.testRuns.results.find((r: any) => r.id === testRunId);
-      expect(finalRun.status.name).toBe('PASS');
+      expect(finalRun.status.name).toBe('PASSED');
       console.log(`     Final status confirmed: ${finalRun.status.name}`);
 
       console.log('  ✓ Complete workflow executed successfully!');

@@ -7,7 +7,7 @@ import {
   ListToolsRequestSchema,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { XrayClient, TestCase, TestExecution, TestRunStatus, TestPlan, TestSet } from './xray-client.js';
+import { XrayClient, TestCase, TestExecution, TestPlan, TestSet } from './xray-client.js';
 
 // Validate required environment variables
 const XRAY_CLIENT_ID = process.env.XRAY_CLIENT_ID;
@@ -18,37 +18,158 @@ if (!XRAY_CLIENT_ID || !XRAY_CLIENT_SECRET) {
   process.exit(1);
 }
 
+const isTrue = (v: string | undefined) => /^(1|true|yes)$/i.test(v ?? '');
+
+/** XRAY_READ_ONLY=true exposes only the read tools. */
+const READ_ONLY = isTrue(process.env.XRAY_READ_ONLY);
+/** delete_test_case is only exposed when XRAY_ENABLE_DELETE=true (and not read-only). */
+const ENABLE_DELETE = isTrue(process.env.XRAY_ENABLE_DELETE) && !READ_ONLY;
+
+const WRITE_TOOLS = new Set([
+  'create_test_case',
+  'delete_test_case',
+  'create_test_execution',
+  'update_test_run_status',
+  'create_test_plan',
+  'add_tests_to_test_plan',
+  'remove_tests_from_test_plan',
+  'create_test_set',
+  'add_tests_to_test_set',
+  'remove_tests_from_test_set',
+]);
+
 // Initialize Xray client
 const xrayClient = new XrayClient({
   clientId: XRAY_CLIENT_ID,
   clientSecret: XRAY_CLIENT_SECRET,
+  baseUrl: process.env.XRAY_BASE_URL || undefined,
+  jiraBaseUrl: process.env.XRAY_JIRA_BASE_URL || undefined,
+});
+
+const MAX_RESULTS = {
+  type: 'number',
+  description: 'Maximum number of results to return (1-100)',
+  default: 50,
+  minimum: 1,
+  maximum: 100,
+};
+
+const START = {
+  type: 'number',
+  description: 'Index of the first result, for pagination (default 0)',
+  default: 0,
+  minimum: 0,
+};
+
+const TEST_REFS = (verb: string) => ({
+  type: 'array',
+  items: { type: 'string' },
+  description: `Tests to ${verb}: Jira keys (e.g. "PROJ-123") or Xray issue ids (e.g. "10001")`,
+});
+
+const PROJECT_KEY = {
+  type: 'string',
+  description: 'The Jira project key (e.g., "PROJ")',
+};
+
+const searchTool = (name: string, what: string): Tool => ({
+  name,
+  description: `Search for ${what} using JQL (Jira Query Language). Results are paginated (max 100 per call).`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      jql: { type: 'string', description: `JQL query to search ${what} (e.g. "project = PROJ AND labels = automation")` },
+      maxResults: MAX_RESULTS,
+      start: START,
+    },
+    required: ['jql'],
+  },
+});
+
+const projectTool = (name: string, what: string): Tool => ({
+  name,
+  description: `List ${what} of a project. Results are paginated (max 100 per call).`,
+  inputSchema: {
+    type: 'object',
+    properties: { projectKey: PROJECT_KEY, maxResults: MAX_RESULTS, start: START },
+    required: ['projectKey'],
+  },
+});
+
+const createContainerTool = (name: string, what: string): Tool => ({
+  name,
+  description: `Create a new ${what} in Xray Cloud`,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      projectKey: PROJECT_KEY,
+      summary: { type: 'string', description: `The ${what} summary/title` },
+      description: { type: 'string', description: `The ${what} description` },
+      testIssueIds: TEST_REFS(`include in this ${what}`),
+      ...(name === 'create_test_execution'
+        ? {
+            testEnvironments: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Test environments (e.g., ["TST", "ACC"])',
+            },
+          }
+        : {}),
+    },
+    required: ['projectKey', 'summary'],
+  },
+});
+
+const membershipTool = (name: string, verb: 'add' | 'remove', container: 'plan' | 'set'): Tool => {
+  const param = container === 'plan' ? 'testPlanIssueId' : 'testSetIssueId';
+  return {
+    name,
+    description: `${verb === 'add' ? 'Add tests to' : 'Remove tests from'} an existing test ${container}`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        [param]: {
+          type: 'string',
+          description: `The test ${container}: Jira key (e.g. "PROJ-789") or Xray issue id`,
+        },
+        testIssueIds: TEST_REFS(verb),
+      },
+      required: [param, 'testIssueIds'],
+    },
+  };
+};
+
+const getByKeyTool = (name: string, param: string, what: string, example: string): Tool => ({
+  name,
+  description: `Get details of a specific ${what} by key`,
+  inputSchema: {
+    type: 'object',
+    properties: { [param]: { type: 'string', description: `The ${what} key (e.g., "${example}")` } },
+    required: [param],
+  },
 });
 
 // Define available tools
-const tools: Tool[] = [
+const allTools: Tool[] = [
   {
     name: 'create_test_case',
     description: 'Create a new test case in Xray Cloud',
     inputSchema: {
       type: 'object',
       properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
+        projectKey: PROJECT_KEY,
         summary: {
           type: 'string',
           description: 'The test case summary/title',
         },
         description: {
           type: 'string',
-          description: 'The test case description',
+          description: 'The test case description (also used as the definition of Generic tests)',
         },
         testType: {
           type: 'string',
           enum: ['Manual', 'Cucumber', 'Generic'],
-          description: 'The type of test case',
-          default: 'Manual',
+          description: 'The type of test case (Xray default: Manual)',
         },
         labels: {
           type: 'array',
@@ -63,54 +184,10 @@ const tools: Tool[] = [
       required: ['projectKey', 'summary'],
     },
   },
-  {
-    name: 'get_test_case',
-    description: 'Get details of a specific test case by key',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testKey: {
-          type: 'string',
-          description: 'The test case key (e.g., "PROJ-123")',
-        },
-      },
-      required: ['testKey'],
-    },
-  },
-  {
-    name: 'update_test_case',
-    description: 'Update an existing test case',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testKey: {
-          type: 'string',
-          description: 'The test case key (e.g., "PROJ-123")',
-        },
-        summary: {
-          type: 'string',
-          description: 'New summary/title for the test case',
-        },
-        description: {
-          type: 'string',
-          description: 'New description for the test case',
-        },
-        labels: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'New labels for the test case',
-        },
-        priority: {
-          type: 'string',
-          description: 'New priority for the test case',
-        },
-      },
-      required: ['testKey'],
-    },
-  },
+  getByKeyTool('get_test_case', 'testKey', 'test case', 'PROJ-123'),
   {
     name: 'delete_test_case',
-    description: 'Delete a test case',
+    description: 'Permanently delete a test case. Irreversible.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,132 +199,27 @@ const tools: Tool[] = [
       required: ['testKey'],
     },
   },
-  {
-    name: 'search_test_cases',
-    description: 'Search for test cases using JQL (Jira Query Language)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jql: {
-          type: 'string',
-          description: 'JQL query to search test cases (e.g., "project = PROJ AND labels = automation")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['jql'],
-    },
-  },
-  {
-    name: 'get_project_test_cases',
-    description: 'Get all test cases for a specific project',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['projectKey'],
-    },
-  },
+  searchTool('search_test_cases', 'test cases'),
+  projectTool('get_project_test_cases', 'test cases'),
+
   // Test Execution tools
+  createContainerTool('create_test_execution', 'test execution'),
   {
-    name: 'create_test_execution',
-    description: 'Create a new test execution in Xray Cloud to run tests',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        summary: {
-          type: 'string',
-          description: 'The test execution summary/title',
-        },
-        description: {
-          type: 'string',
-          description: 'The test execution description',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to include in this execution (e.g., ["10001", "10002"])',
-        },
-        testEnvironments: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test environments (e.g., ["Chrome", "iOS"])',
-        },
-      },
-      required: ['projectKey', 'summary'],
-    },
+    ...getByKeyTool('get_test_execution', 'testExecutionKey', 'test execution', 'PROJ-456'),
+    description: 'Get details of a specific test execution by key, including all its test runs',
   },
+  searchTool('search_test_executions', 'test executions'),
+  projectTool('get_project_test_executions', 'test executions'),
   {
-    name: 'get_test_execution',
-    description: 'Get details of a specific test execution by key, including all test runs',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testExecutionKey: {
-          type: 'string',
-          description: 'The test execution key (e.g., "PROJ-456")',
-        },
-      },
-      required: ['testExecutionKey'],
-    },
-  },
-  {
-    name: 'search_test_executions',
-    description: 'Search for test executions using JQL (Jira Query Language)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jql: {
-          type: 'string',
-          description: 'JQL query to search test executions (e.g., "project = PROJ AND created >= -7d")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['jql'],
-    },
-  },
-  {
-    name: 'get_project_test_executions',
-    description: 'Get all test executions for a specific project',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['projectKey'],
-    },
+    name: 'get_test_run_statuses',
+    description: 'List the test run statuses configured on this Xray instance (valid values for update_test_run_status)',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'update_test_run_status',
-    description: 'Update the status of a specific test run (e.g., mark as PASS or FAIL)',
+    description:
+      'Update the status of a specific test run. The status must be one configured on the instance ' +
+      '(see get_test_run_statuses), e.g. PASSED, FAILED, TO DO, EXECUTING, BLOCKED.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -257,256 +229,48 @@ const tools: Tool[] = [
         },
         status: {
           type: 'string',
-          enum: ['TODO', 'EXECUTING', 'PASS', 'FAIL', 'ABORTED', 'PASSED', 'FAILED'],
-          description: 'The new status for the test run',
+          description: 'The new status name, exactly as returned by get_test_run_statuses',
         },
       },
       required: ['testRunId', 'status'],
     },
   },
+
   // Test Plan tools
+  createContainerTool('create_test_plan', 'test plan'),
   {
-    name: 'create_test_plan',
-    description: 'Create a new test plan in Xray Cloud to organize tests',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        summary: {
-          type: 'string',
-          description: 'The test plan summary/title',
-        },
-        description: {
-          type: 'string',
-          description: 'The test plan description',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to include in this plan',
-        },
-      },
-      required: ['projectKey', 'summary'],
-    },
+    ...getByKeyTool('get_test_plan', 'testPlanKey', 'test plan', 'PROJ-789'),
+    description: 'Get details of a specific test plan by key, including its first 100 tests and the total',
   },
-  {
-    name: 'get_test_plan',
-    description: 'Get details of a specific test plan by key, including all tests',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testPlanKey: {
-          type: 'string',
-          description: 'The test plan key (e.g., "PROJ-789")',
-        },
-      },
-      required: ['testPlanKey'],
-    },
-  },
-  {
-    name: 'search_test_plans',
-    description: 'Search for test plans using JQL (Jira Query Language)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jql: {
-          type: 'string',
-          description: 'JQL query to search test plans',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['jql'],
-    },
-  },
-  {
-    name: 'get_project_test_plans',
-    description: 'Get all test plans for a specific project',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['projectKey'],
-    },
-  },
-  {
-    name: 'add_tests_to_test_plan',
-    description: 'Add tests to an existing test plan',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testPlanIssueId: {
-          type: 'string',
-          description: 'The test plan issue ID (not key)',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to add',
-        },
-      },
-      required: ['testPlanIssueId', 'testIssueIds'],
-    },
-  },
-  {
-    name: 'remove_tests_from_test_plan',
-    description: 'Remove tests from an existing test plan',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testPlanIssueId: {
-          type: 'string',
-          description: 'The test plan issue ID (not key)',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to remove',
-        },
-      },
-      required: ['testPlanIssueId', 'testIssueIds'],
-    },
-  },
+  searchTool('search_test_plans', 'test plans'),
+  projectTool('get_project_test_plans', 'test plans'),
+  membershipTool('add_tests_to_test_plan', 'add', 'plan'),
+  membershipTool('remove_tests_from_test_plan', 'remove', 'plan'),
+
   // Test Set tools
+  createContainerTool('create_test_set', 'test set'),
   {
-    name: 'create_test_set',
-    description: 'Create a new test set in Xray Cloud to group related tests',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        summary: {
-          type: 'string',
-          description: 'The test set summary/title',
-        },
-        description: {
-          type: 'string',
-          description: 'The test set description',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to include in this set',
-        },
-      },
-      required: ['projectKey', 'summary'],
-    },
+    ...getByKeyTool('get_test_set', 'testSetKey', 'test set', 'PROJ-890'),
+    description: 'Get details of a specific test set by key, including its first 100 tests and the total',
   },
-  {
-    name: 'get_test_set',
-    description: 'Get details of a specific test set by key, including all tests',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testSetKey: {
-          type: 'string',
-          description: 'The test set key (e.g., "PROJ-890")',
-        },
-      },
-      required: ['testSetKey'],
-    },
-  },
-  {
-    name: 'search_test_sets',
-    description: 'Search for test sets using JQL (Jira Query Language)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        jql: {
-          type: 'string',
-          description: 'JQL query to search test sets',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['jql'],
-    },
-  },
-  {
-    name: 'get_project_test_sets',
-    description: 'Get all test sets for a specific project',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectKey: {
-          type: 'string',
-          description: 'The Jira project key (e.g., "PROJ")',
-        },
-        maxResults: {
-          type: 'number',
-          description: 'Maximum number of results to return',
-          default: 50,
-        },
-      },
-      required: ['projectKey'],
-    },
-  },
-  {
-    name: 'add_tests_to_test_set',
-    description: 'Add tests to an existing test set',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testSetIssueId: {
-          type: 'string',
-          description: 'The test set issue ID (not key)',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to add',
-        },
-      },
-      required: ['testSetIssueId', 'testIssueIds'],
-    },
-  },
-  {
-    name: 'remove_tests_from_test_set',
-    description: 'Remove tests from an existing test set',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        testSetIssueId: {
-          type: 'string',
-          description: 'The test set issue ID (not key)',
-        },
-        testIssueIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Array of test issue IDs to remove',
-        },
-      },
-      required: ['testSetIssueId', 'testIssueIds'],
-    },
-  },
+  searchTool('search_test_sets', 'test sets'),
+  projectTool('get_project_test_sets', 'test sets'),
+  membershipTool('add_tests_to_test_set', 'add', 'set'),
+  membershipTool('remove_tests_from_test_set', 'remove', 'set'),
 ];
+
+const tools = allTools.filter((tool) => {
+  if (READ_ONLY && WRITE_TOOLS.has(tool.name)) return false;
+  if (tool.name === 'delete_test_case' && !ENABLE_DELETE) return false;
+  return true;
+});
+const enabledTools = new Set(tools.map((t) => t.name));
 
 // Create server instance
 const server = new Server(
   {
     name: 'xray-mcp-server',
-    version: '1.0.0',
+    version: '1.1.0',
   },
   {
     capabilities: {
@@ -520,368 +284,174 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools };
 });
 
+const json = (result: unknown) => ({
+  content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+});
+const text = (message: string) => ({ content: [{ type: 'text', text: message }] });
+
+const str = (args: Record<string, unknown>, name: string): string => {
+  const v = args[name];
+  if (typeof v !== 'string' || v.trim() === '') throw new Error(`Missing or invalid argument: ${name}`);
+  return v;
+};
+const optStr = (args: Record<string, unknown>, name: string): string | undefined => {
+  const v = args[name];
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string') throw new Error(`Invalid argument: ${name} must be a string`);
+  return v;
+};
+const optStrArray = (args: Record<string, unknown>, name: string): string[] | undefined => {
+  const v = args[name];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) {
+    throw new Error(`Invalid argument: ${name} must be an array of strings`);
+  }
+  return v as string[];
+};
+const strArray = (args: Record<string, unknown>, name: string): string[] => {
+  const v = optStrArray(args, name);
+  if (!v || v.length === 0) throw new Error(`Missing argument: ${name}`);
+  return v;
+};
+const num = (args: Record<string, unknown>, name: string): number | undefined =>
+  typeof args[name] === 'number' ? (args[name] as number) : undefined;
+
 // Handle tool execution
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
-
-  if (!args) {
-    throw new Error('Missing arguments');
-  }
+  const { name } = request.params;
+  const args = (request.params.arguments ?? {}) as Record<string, unknown>;
 
   try {
+    if (!enabledTools.has(name)) {
+      throw new Error(`Unknown or disabled tool: ${name}`);
+    }
+
     switch (name) {
       case 'create_test_case': {
         const testCase: TestCase = {
-          projectKey: args.projectKey as string,
-          summary: args.summary as string,
-          description: args.description as string | undefined,
-          testType: args.testType as 'Manual' | 'Cucumber' | 'Generic' | undefined,
-          labels: args.labels as string[] | undefined,
-          priority: args.priority as string | undefined,
+          projectKey: str(args, 'projectKey'),
+          summary: str(args, 'summary'),
+          description: optStr(args, 'description'),
+          testType: optStr(args, 'testType') as TestCase['testType'],
+          labels: optStrArray(args, 'labels'),
+          priority: optStr(args, 'priority'),
         };
-
-        const result = await xrayClient.createTestCase(testCase);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
+        return json(await xrayClient.createTestCase(testCase));
       }
 
-      case 'get_test_case': {
-        const result = await xrayClient.getTestCase(args.testKey as string);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
-
-      case 'update_test_case': {
-        const updates: Partial<TestCase> = {};
-        if (args.summary) updates.summary = args.summary as string;
-        if (args.description) updates.description = args.description as string;
-        if (args.labels) updates.labels = args.labels as string[];
-        if (args.priority) updates.priority = args.priority as string;
-
-        await xrayClient.updateTestCase(args.testKey as string, updates);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Test case ${args.testKey} updated successfully`,
-            },
-          ],
-        };
-      }
+      case 'get_test_case':
+        return json(await xrayClient.getTestCase(str(args, 'testKey')));
 
       case 'delete_test_case': {
-        await xrayClient.deleteTestCase(args.testKey as string);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Test case ${args.testKey} deleted successfully`,
-            },
-          ],
-        };
+        const key = str(args, 'testKey');
+        await xrayClient.deleteTestCase(key);
+        return text(`Test case ${key} deleted successfully`);
       }
 
-      case 'search_test_cases': {
-        const result = await xrayClient.searchTestCases(
-          args.jql as string,
-          args.maxResults as number | undefined
-        );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
+      case 'search_test_cases':
+        return json(await xrayClient.searchTestCases(str(args, 'jql'), num(args, 'maxResults'), num(args, 'start')));
 
-      case 'get_project_test_cases': {
-        const result = await xrayClient.getTestCasesByProject(
-          args.projectKey as string,
-          args.maxResults as number | undefined
+      case 'get_project_test_cases':
+        return json(
+          await xrayClient.getTestCasesByProject(str(args, 'projectKey'), num(args, 'maxResults'), num(args, 'start'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
       // Test Execution handlers
       case 'create_test_execution': {
         const testExecution: TestExecution = {
-          projectKey: args.projectKey as string,
-          summary: args.summary as string,
-          description: args.description as string | undefined,
-          testIssueIds: args.testIssueIds as string[] | undefined,
-          testEnvironments: args.testEnvironments as string[] | undefined,
+          projectKey: str(args, 'projectKey'),
+          summary: str(args, 'summary'),
+          description: optStr(args, 'description'),
+          testIssueIds: optStrArray(args, 'testIssueIds'),
+          testEnvironments: optStrArray(args, 'testEnvironments'),
         };
-
-        const result = await xrayClient.createTestExecution(testExecution);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
+        return json(await xrayClient.createTestExecution(testExecution));
       }
 
-      case 'get_test_execution': {
-        const result = await xrayClient.getTestExecution(args.testExecutionKey as string);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
+      case 'get_test_execution':
+        return json(await xrayClient.getTestExecution(str(args, 'testExecutionKey')));
 
-      case 'search_test_executions': {
-        const result = await xrayClient.searchTestExecutions(
-          args.jql as string,
-          args.maxResults as number | undefined
+      case 'search_test_executions':
+        return json(
+          await xrayClient.searchTestExecutions(str(args, 'jql'), num(args, 'maxResults'), num(args, 'start'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
-      case 'get_project_test_executions': {
-        const result = await xrayClient.getTestExecutionsByProject(
-          args.projectKey as string,
-          args.maxResults as number | undefined
+      case 'get_project_test_executions':
+        return json(
+          await xrayClient.getTestExecutionsByProject(str(args, 'projectKey'), num(args, 'maxResults'), num(args, 'start'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
+
+      case 'get_test_run_statuses':
+        return json(await xrayClient.getTestRunStatuses());
 
       case 'update_test_run_status': {
-        const result = await xrayClient.updateTestRunStatus(
-          args.testRunId as string,
-          args.status as TestRunStatus
-        );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Test run ${args.testRunId} status updated to ${args.status}: ${result}`,
-            },
-          ],
-        };
+        const runId = str(args, 'testRunId');
+        const status = str(args, 'status');
+        const result = await xrayClient.updateTestRunStatus(runId, status);
+        return text(`Test run ${runId} status updated to ${status}: ${result}`);
       }
 
       case 'create_test_plan': {
         const testPlan: TestPlan = {
-          projectKey: args.projectKey as string,
-          summary: args.summary as string,
-          description: args.description as string | undefined,
-          testIssueIds: args.testIssueIds as string[] | undefined,
+          projectKey: str(args, 'projectKey'),
+          summary: str(args, 'summary'),
+          description: optStr(args, 'description'),
+          testIssueIds: optStrArray(args, 'testIssueIds'),
         };
-
-        const result = await xrayClient.createTestPlan(testPlan);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
+        return json(await xrayClient.createTestPlan(testPlan));
       }
 
-      case 'get_test_plan': {
-        const result = await xrayClient.getTestPlan(args.testPlanKey as string);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
+      case 'get_test_plan':
+        return json(await xrayClient.getTestPlan(str(args, 'testPlanKey')));
 
-      case 'search_test_plans': {
-        const result = await xrayClient.searchTestPlans(
-          args.jql as string,
-          args.maxResults as number | undefined
+      case 'search_test_plans':
+        return json(await xrayClient.searchTestPlans(str(args, 'jql'), num(args, 'maxResults'), num(args, 'start')));
+
+      case 'get_project_test_plans':
+        return json(
+          await xrayClient.getTestPlansByProject(str(args, 'projectKey'), num(args, 'maxResults'), num(args, 'start'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
-      case 'get_project_test_plans': {
-        const result = await xrayClient.getTestPlansByProject(
-          args.projectKey as string,
-          args.maxResults as number | undefined
+      case 'add_tests_to_test_plan':
+        return json(
+          await xrayClient.addTestsToTestPlan(str(args, 'testPlanIssueId'), strArray(args, 'testIssueIds'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
-      case 'add_tests_to_test_plan': {
-        const result = await xrayClient.addTestsToTestPlan(
-          args.testPlanIssueId as string,
-          args.testIssueIds as string[]
+      case 'remove_tests_from_test_plan':
+        return text(
+          await xrayClient.removeTestsFromTestPlan(str(args, 'testPlanIssueId'), strArray(args, 'testIssueIds'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
-
-      case 'remove_tests_from_test_plan': {
-        const result = await xrayClient.removeTestsFromTestPlan(
-          args.testPlanIssueId as string,
-          args.testIssueIds as string[]
-        );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
       case 'create_test_set': {
         const testSet: TestSet = {
-          projectKey: args.projectKey as string,
-          summary: args.summary as string,
-          description: args.description as string | undefined,
-          testIssueIds: args.testIssueIds as string[] | undefined,
+          projectKey: str(args, 'projectKey'),
+          summary: str(args, 'summary'),
+          description: optStr(args, 'description'),
+          testIssueIds: optStrArray(args, 'testIssueIds'),
         };
-
-        const result = await xrayClient.createTestSet(testSet);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
+        return json(await xrayClient.createTestSet(testSet));
       }
 
-      case 'get_test_set': {
-        const result = await xrayClient.getTestSet(args.testSetKey as string);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
+      case 'get_test_set':
+        return json(await xrayClient.getTestSet(str(args, 'testSetKey')));
 
-      case 'search_test_sets': {
-        const result = await xrayClient.searchTestSets(
-          args.jql as string,
-          args.maxResults as number | undefined
+      case 'search_test_sets':
+        return json(await xrayClient.searchTestSets(str(args, 'jql'), num(args, 'maxResults'), num(args, 'start')));
+
+      case 'get_project_test_sets':
+        return json(
+          await xrayClient.getTestSetsByProject(str(args, 'projectKey'), num(args, 'maxResults'), num(args, 'start'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
-      case 'get_project_test_sets': {
-        const result = await xrayClient.getTestSetsByProject(
-          args.projectKey as string,
-          args.maxResults as number | undefined
+      case 'add_tests_to_test_set':
+        return json(
+          await xrayClient.addTestsToTestSet(str(args, 'testSetIssueId'), strArray(args, 'testIssueIds'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
-      case 'add_tests_to_test_set': {
-        const result = await xrayClient.addTestsToTestSet(
-          args.testSetIssueId as string,
-          args.testIssueIds as string[]
+      case 'remove_tests_from_test_set':
+        return text(
+          await xrayClient.removeTestsFromTestSet(str(args, 'testSetIssueId'), strArray(args, 'testIssueIds'))
         );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
-
-      case 'remove_tests_from_test_set': {
-        const result = await xrayClient.removeTestsFromTestSet(
-          args.testSetIssueId as string,
-          args.testIssueIds as string[]
-        );
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      }
 
       default:
         throw new Error(`Unknown tool: ${name}`);

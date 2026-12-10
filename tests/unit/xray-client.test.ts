@@ -15,7 +15,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
     // Mock authentication endpoint
     nock('https://xray.cloud.getxray.app')
       .persist()
-      .post('/api/v1/authenticate', {
+      .post('/api/v2/authenticate', {
         client_id: mockClientId,
         client_secret: mockClientSecret,
       })
@@ -44,7 +44,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
     it('should handle authentication failure', async () => {
       nock.cleanAll();
       nock('https://xray.cloud.getxray.app')
-        .post('/api/v1/authenticate')
+        .post('/api/v2/authenticate')
         .reply(401, { error: 'Invalid credentials' });
 
       const failClient = new XrayClient({
@@ -328,23 +328,39 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
     });
 
     describe('updateTestRunStatus', () => {
-      it('should update test run status', async () => {
-        const mockResponse = {
-          updateTestRunStatus: 'Status updated successfully',
-        };
+      const statuses = {
+        getStatuses: [
+          { name: 'PASSED', final: true },
+          { name: 'FAILED', final: true },
+          { name: 'TO DO', final: false },
+        ],
+      };
 
+      it('should update test run status after checking it against the instance statuses', async () => {
         nock('https://xray.cloud.getxray.app')
+          .post('/api/v2/graphql', (body) => body.query.includes('GetStatuses'))
+          .reply(200, { data: statuses })
           .post('/api/v2/graphql', (body) => {
             expect(body.query).toContain('mutation UpdateTestRunStatus');
             expect(body.variables.id).toBe('run123');
-            expect(body.variables.status).toBe('PASS');
+            expect(body.variables.status).toBe('PASSED');
             return true;
           })
-          .reply(200, { data: mockResponse });
+          .reply(200, { data: { updateTestRunStatus: 'Status updated successfully' } });
 
-        const result = await client.updateTestRunStatus('run123', 'PASS');
+        const result = await client.updateTestRunStatus('run123', 'PASSED');
 
         expect(result).toBe('Status updated successfully');
+      });
+
+      it('should reject a status that is not configured on the instance', async () => {
+        nock('https://xray.cloud.getxray.app')
+          .post('/api/v2/graphql', (body) => body.query.includes('GetStatuses'))
+          .reply(200, { data: statuses });
+
+        await expect(client.updateTestRunStatus('run123', 'PASS')).rejects.toThrow(
+          'Unknown test run status "PASS". Allowed: PASSED, FAILED, TO DO'
+        );
       });
     });
 
@@ -392,7 +408,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           createTestPlan: {
             testPlan: {
               issueId: '20001',
-              jira: { key: 'TEST-PLAN-1', summary: 'Q1 Test Plan' },
+              jira: { key: 'TEST-901', summary: 'Q1 Test Plan' },
               tests: { results: [] },
             },
             warnings: [],
@@ -414,7 +430,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
         });
 
         expect(result.issueId).toBe('20001');
-        expect(result.key).toBe('TEST-PLAN-1');
+        expect(result.key).toBe('TEST-901');
       });
     });
 
@@ -425,7 +441,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
             total: 1,
             results: [{
               issueId: '20001',
-              jira: { key: 'TEST-PLAN-1', summary: 'Q1 Test Plan' },
+              jira: { key: 'TEST-901', summary: 'Q1 Test Plan' },
               tests: { results: [] },
             }],
           },
@@ -438,10 +454,10 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           })
           .reply(200, { data: mockResponse });
 
-        const result = await client.getTestPlan('TEST-PLAN-1');
+        const result = await client.getTestPlan('TEST-901');
 
         expect(result.issueId).toBe('20001');
-        expect(result.jira.key).toBe('TEST-PLAN-1');
+        expect(result.jira.key).toBe('TEST-901');
       });
     });
 
@@ -451,8 +467,8 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           getTestPlans: {
             total: 2,
             results: [
-              { issueId: '20001', jira: { key: 'TEST-PLAN-1' } },
-              { issueId: '20002', jira: { key: 'TEST-PLAN-2' } },
+              { issueId: '20001', jira: { key: 'TEST-901' } },
+              { issueId: '20002', jira: { key: 'TEST-902' } },
             ],
           },
         };
@@ -499,10 +515,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
     describe('removeTestsFromTestPlan', () => {
       it('should remove tests from test plan', async () => {
         const mockResponse = {
-          removeTestsFromTestPlan: {
-            removedTests: ['10001'],
-            warning: null,
-          },
+          removeTestsFromTestPlan: 'Tests removed',
         };
 
         nock('https://xray.cloud.getxray.app')
@@ -516,7 +529,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
 
         const result = await client.removeTestsFromTestPlan('20001', ['10001']);
 
-        expect(result.removedTests).toEqual(['10001']);
+        expect(result).toBe('Tests removed');
       });
     });
   });
@@ -528,7 +541,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           createTestSet: {
             testSet: {
               issueId: '30001',
-              jira: { key: 'TEST-SET-1', summary: 'Smoke Tests' },
+              jira: { key: 'TEST-911', summary: 'Smoke Tests' },
               tests: { results: [] },
             },
             warnings: [],
@@ -550,7 +563,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
         });
 
         expect(result.issueId).toBe('30001');
-        expect(result.key).toBe('TEST-SET-1');
+        expect(result.key).toBe('TEST-911');
       });
     });
 
@@ -561,7 +574,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
             total: 1,
             results: [{
               issueId: '30001',
-              jira: { key: 'TEST-SET-1', summary: 'Smoke Tests' },
+              jira: { key: 'TEST-911', summary: 'Smoke Tests' },
               tests: { results: [] },
             }],
           },
@@ -574,10 +587,10 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           })
           .reply(200, { data: mockResponse });
 
-        const result = await client.getTestSet('TEST-SET-1');
+        const result = await client.getTestSet('TEST-911');
 
         expect(result.issueId).toBe('30001');
-        expect(result.jira.key).toBe('TEST-SET-1');
+        expect(result.jira.key).toBe('TEST-911');
       });
     });
 
@@ -587,8 +600,8 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
           getTestSets: {
             total: 2,
             results: [
-              { issueId: '30001', jira: { key: 'TEST-SET-1' } },
-              { issueId: '30002', jira: { key: 'TEST-SET-2' } },
+              { issueId: '30001', jira: { key: 'TEST-911' } },
+              { issueId: '30002', jira: { key: 'TEST-912' } },
             ],
           },
         };
@@ -635,10 +648,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
     describe('removeTestsFromTestSet', () => {
       it('should remove tests from test set', async () => {
         const mockResponse = {
-          removeTestsFromTestSet: {
-            removedTests: ['10001'],
-            warning: null,
-          },
+          removeTestsFromTestSet: 'Tests removed',
         };
 
         nock('https://xray.cloud.getxray.app')
@@ -652,7 +662,7 @@ describe('XrayClient - Unit Tests (Mocked)', () => {
 
         const result = await client.removeTestsFromTestSet('30001', ['10001']);
 
-        expect(result.removedTests).toEqual(['10001']);
+        expect(result).toBe('Tests removed');
       });
     });
   });

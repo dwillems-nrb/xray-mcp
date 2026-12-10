@@ -3,13 +3,20 @@ import axios, { AxiosInstance } from 'axios';
 export interface XrayConfig {
   clientId: string;
   clientSecret: string;
+  /** Base URL of the Xray Cloud API v2. Defaults to the global region. */
   baseUrl?: string;
+  /** Optional Jira site URL (e.g. https://acme.atlassian.net), used to build browse links. */
+  jiraBaseUrl?: string;
 }
 
-export interface XrayAuthResponse {
-  access_token: string;
-  expires_in: number;
-}
+export const DEFAULT_XRAY_BASE_URL = 'https://xray.cloud.getxray.app/api/v2';
+
+/** Xray Cloud caps every `limit` argument at 100. */
+export const MAX_PAGE_SIZE = 100;
+
+const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]*-[1-9][0-9]*$/;
+const PROJECT_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
+const ISSUE_ID_PATTERN = /^[0-9]+$/;
 
 export interface TestCase {
   id?: string;
@@ -27,12 +34,13 @@ export interface TestCase {
 export interface TestCaseResponse {
   id: string;
   key: string;
-  self: string;
+  self?: string;
 }
 
 export interface TestExecution {
   summary: string;
   projectKey: string;
+  /** Test issue ids or keys (keys are resolved to ids). */
   testIssueIds?: string[];
   testEnvironments?: string[];
   description?: string;
@@ -56,14 +64,20 @@ export interface TestRun {
   };
   startedOn?: string;
   finishedOn?: string;
-  executedBy?: string;
+  executedById?: string;
 }
 
-export type TestRunStatus = 'TODO' | 'EXECUTING' | 'PASS' | 'FAIL' | 'ABORTED' | 'PASSED' | 'FAILED';
+/**
+ * Test run status name. Statuses are configurable per Xray instance
+ * (e.g. PASSED, FAILED, TO DO, EXECUTING, BLOCKED...), so this is validated
+ * at runtime against `getStatuses` rather than with a hard-coded enum.
+ */
+export type TestRunStatus = string;
 
 export interface TestPlan {
   summary: string;
   projectKey: string;
+  /** Test issue ids or keys (keys are resolved to ids). */
   testIssueIds?: string[];
   description?: string;
 }
@@ -77,6 +91,7 @@ export interface TestPlanResponse {
 export interface TestSet {
   summary: string;
   projectKey: string;
+  /** Test issue ids or keys (keys are resolved to ids). */
   testIssueIds?: string[];
   description?: string;
 }
@@ -87,31 +102,66 @@ export interface TestSetResponse {
   tests?: any[];
 }
 
+export function assertIssueKey(value: unknown, label = 'issue key'): string {
+  if (typeof value !== 'string' || !ISSUE_KEY_PATTERN.test(value)) {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)} (expected a Jira key such as "PROJ-123")`);
+  }
+  return value;
+}
+
+export function assertProjectKey(value: unknown): string {
+  if (typeof value !== 'string' || !PROJECT_KEY_PATTERN.test(value)) {
+    throw new Error(`Invalid project key: ${JSON.stringify(value)} (expected e.g. "PROJ")`);
+  }
+  return value;
+}
+
+export function clampLimit(value: unknown, fallback = 50): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.min(Math.max(n, 1), MAX_PAGE_SIZE);
+}
+
+function clampStart(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+const TEST_RUN_FIELDS = `
+  id
+  status {
+    name
+    description
+  }
+  test {
+    issueId
+    jira(fields: ["key", "summary"])
+  }
+  startedOn
+  finishedOn
+  executedById
+`;
+
 export class XrayClient {
-  private config: XrayConfig;
-  private client: AxiosInstance;
+  private config: XrayConfig & { baseUrl: string };
   private graphqlClient: AxiosInstance;
   private accessToken: string | null = null;
   private tokenExpiry: number = 0;
+  private statusNames: Set<string> | null = null;
 
   constructor(config: XrayConfig) {
-    this.config = {
-      ...config,
-      baseUrl: config.baseUrl || 'https://xray.cloud.getxray.app/api/v2'
-    };
-
-    this.client = axios.create({
-      baseURL: this.config.baseUrl,
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    });
+    const baseUrl = (config.baseUrl || DEFAULT_XRAY_BASE_URL).replace(/\/+$/, '');
+    if (!baseUrl.startsWith('https://')) {
+      throw new Error(`XRAY_BASE_URL must use https: ${baseUrl}`);
+    }
+    this.config = { ...config, baseUrl };
 
     this.graphqlClient = axios.create({
       baseURL: this.config.baseUrl,
       headers: {
         'Content-Type': 'application/json'
-      }
+      },
+      // Never follow redirects with the bearer token attached.
+      maxRedirects: 0,
+      timeout: 60_000
     });
   }
 
@@ -119,14 +169,13 @@ export class XrayClient {
    * Authenticate with Xray Cloud API and get access token
    */
   private async authenticate(): Promise<string> {
-    // Check if we have a valid token
     if (this.accessToken && Date.now() < this.tokenExpiry) {
       return this.accessToken;
     }
 
     try {
       const response = await axios.post<string>(
-        'https://xray.cloud.getxray.app/api/v1/authenticate',
+        `${this.config.baseUrl}/authenticate`,
         {
           client_id: this.config.clientId,
           client_secret: this.config.clientSecret
@@ -134,52 +183,30 @@ export class XrayClient {
         {
           headers: {
             'Content-Type': 'application/json'
-          }
+          },
+          maxRedirects: 0,
+          timeout: 30_000
         }
       );
 
       this.accessToken = response.data;
-      // Set expiry to 23 hours from now (tokens are valid for 24 hours)
+      // Tokens are valid for 24 hours; refresh one hour early.
       this.tokenExpiry = Date.now() + (23 * 60 * 60 * 1000);
 
       return this.accessToken;
     } catch (error) {
       if (axios.isAxiosError(error)) {
-        throw new Error(`Authentication failed: ${error.response?.data || error.message}`);
+        // Only the status is reported: the request body holds the client secret.
+        throw new Error(`Authentication failed (${error.response?.status ?? error.code ?? 'network error'})`);
       }
       throw error;
     }
   }
 
   /**
-   * Make an authenticated request to the Xray API
+   * Make a GraphQL query to Xray API. Retries once with a fresh token on 401.
    */
-  private async request<T>(method: string, url: string, data?: any): Promise<T> {
-    const token = await this.authenticate();
-
-    try {
-      const response = await this.client.request<T>({
-        method,
-        url,
-        data,
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      });
-
-      return response.data;
-    } catch (error) {
-      if (axios.isAxiosError(error)) {
-        throw new Error(`API request failed: ${error.response?.data?.error || error.message}`);
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Make a GraphQL query to Xray API
-   */
-  private async graphqlRequest<T>(query: string, variables?: any): Promise<T> {
+  private async graphqlRequest<T>(query: string, variables?: any, retried = false): Promise<T> {
     const token = await this.authenticate();
 
     try {
@@ -203,6 +230,11 @@ export class XrayClient {
       return response.data.data;
     } catch (error) {
       if (axios.isAxiosError(error)) {
+        if (error.response?.status === 401 && !retried) {
+          this.accessToken = null;
+          this.tokenExpiry = 0;
+          return this.graphqlRequest<T>(query, variables, true);
+        }
         const errorDetails = error.response?.data
           ? JSON.stringify(error.response.data)
           : error.message;
@@ -212,10 +244,93 @@ export class XrayClient {
     }
   }
 
+  // ========================================
+  // Reference resolution
+  // ========================================
+
+  /**
+   * Resolve test references to Xray issue ids. Accepts numeric issue ids
+   * (passed through) and Jira keys (resolved with a single JQL query).
+   */
+  async resolveTestIssueIds(refs: string[]): Promise<string[]> {
+    if (!Array.isArray(refs)) {
+      throw new Error('testIssueIds must be an array of issue ids or keys');
+    }
+    const keys = refs.filter((r) => !ISSUE_ID_PATTERN.test(String(r)));
+    if (keys.length === 0) {
+      return refs.map(String);
+    }
+    keys.forEach((k) => assertIssueKey(k, 'test key'));
+    if (keys.length > MAX_PAGE_SIZE) {
+      throw new Error(`Cannot resolve more than ${MAX_PAGE_SIZE} test keys at once`);
+    }
+
+    const query = `
+      query ResolveTests($jql: String!, $limit: Int!) {
+        getTests(jql: $jql, limit: $limit) {
+          results {
+            issueId
+            jira(fields: ["key"])
+          }
+        }
+      }
+    `;
+    const result = await this.graphqlRequest<{ getTests: any }>(query, {
+      jql: `key in (${keys.join(', ')})`,
+      limit: MAX_PAGE_SIZE
+    });
+
+    const byKey = new Map<string, string>(
+      result.getTests.results.map((t: any) => [t.jira.key, t.issueId])
+    );
+    const missing = keys.filter((k) => !byKey.has(k));
+    if (missing.length > 0) {
+      throw new Error(`Tests not found in Xray: ${missing.join(', ')}`);
+    }
+    return refs.map((r) => (ISSUE_ID_PATTERN.test(String(r)) ? String(r) : byKey.get(r)!));
+  }
+
+  private async resolveIssueId(ref: string, kind: 'plan' | 'set'): Promise<string> {
+    if (ISSUE_ID_PATTERN.test(String(ref))) {
+      return String(ref);
+    }
+    const entity = kind === 'plan' ? await this.getTestPlan(ref) : await this.getTestSet(ref);
+    return entity.issueId;
+  }
+
+  /** Fetch a single entity by key and check that Xray returned exactly that key. */
+  private async getByKey(queryName: string, fields: string, key: string, label: string): Promise<any> {
+    assertIssueKey(key, `${label} key`);
+    const query = `
+      query ${queryName}($jql: String!, $limit: Int!) {
+        ${fields}
+      }
+    `;
+    const rootField = fields.trim().split('(')[0];
+    const result = await this.graphqlRequest<Record<string, any>>(query, {
+      jql: `key = '${key}'`,
+      limit: 1
+    });
+    const page = result[rootField];
+    if (!page || page.total === 0 || page.results.length === 0) {
+      throw new Error(`${label[0].toUpperCase()}${label.slice(1)} ${key} not found`);
+    }
+    const entity = page.results[0];
+    if (entity.jira?.key && entity.jira.key !== key) {
+      throw new Error(`Xray returned ${entity.jira.key} when ${key} was requested`);
+    }
+    return entity;
+  }
+
+  // ========================================
+  // Test Case Methods
+  // ========================================
+
   /**
    * Create a new test case using GraphQL mutation
    */
   async createTestCase(testCase: TestCase): Promise<TestCaseResponse> {
+    assertProjectKey(testCase.projectKey);
     const mutation = `
       mutation CreateTest($jira: JSON!, $testType: UpdateTestTypeInput, $unstructured: String) {
         createTest(jira: $jira, testType: $testType, unstructured: $unstructured) {
@@ -253,8 +368,7 @@ export class XrayClient {
     }
 
     const variables: any = {
-      jira: jiraFields,
-      unstructured: testCase.description || ''
+      jira: jiraFields
     };
 
     if (testCase.testType) {
@@ -263,21 +377,29 @@ export class XrayClient {
       };
     }
 
-    const result = await this.graphqlRequest<{ createTest: any }>(mutation, variables);
+    // The unstructured definition only exists for Generic tests.
+    if (testCase.testType === 'Generic' && testCase.description) {
+      variables.unstructured = testCase.description;
+    }
 
-    return {
+    const result = await this.graphqlRequest<{ createTest: any }>(mutation, variables);
+    const key = result.createTest.test.jira.key;
+
+    const response: TestCaseResponse = {
       id: result.createTest.test.issueId,
-      key: result.createTest.test.jira.key,
-      self: `https://your-jira-instance.atlassian.net/browse/${result.createTest.test.jira.key}`
+      key
     };
+    if (this.config.jiraBaseUrl) {
+      response.self = `${this.config.jiraBaseUrl.replace(/\/+$/, '')}/browse/${key}`;
+    }
+    return response;
   }
 
   /**
    * Get a test case by key using GraphQL
    */
   async getTestCase(testKey: string): Promise<any> {
-    const query = `
-      query GetTest($jql: String!, $limit: Int!) {
+    return this.getByKey('GetTest', `
         getTests(jql: $jql, limit: $limit) {
           total
           results {
@@ -297,37 +419,7 @@ export class XrayClient {
             gherkin
             unstructured
           }
-        }
-      }
-    `;
-
-    const variables = {
-      jql: `key = '${testKey}'`,
-      limit: 1
-    };
-
-    const result = await this.graphqlRequest<{ getTests: any }>(query, variables);
-
-    if (result.getTests.total === 0) {
-      throw new Error(`Test case ${testKey} not found`);
-    }
-
-    return result.getTests.results[0];
-  }
-
-  /**
-   * Update a test case
-   * Note: Xray GraphQL API has specific mutations for test definition updates
-   * (updateUnstructuredTestDefinition, updateGherkinTestDefinition, etc.)
-   * For general Jira field updates (summary, description, labels), use Jira REST API directly
-   */
-  async updateTestCase(testKey: string, updates: Partial<TestCase>): Promise<void> {
-    throw new Error(
-      'Direct test case update is not supported via Xray GraphQL API. ' +
-      'Use Jira REST API to update standard fields (summary, description, labels, priority). ' +
-      'Use specific Xray mutations for test definition updates: ' +
-      'updateUnstructuredTestDefinition, updateGherkinTestDefinition, updateTestType, etc.'
-    );
+        }`, testKey, 'test case');
   }
 
   /**
@@ -335,7 +427,6 @@ export class XrayClient {
    * First retrieves the issueId from the test key, then deletes it
    */
   async deleteTestCase(testKey: string): Promise<void> {
-    // First, get the issueId from the test key
     const test = await this.getTestCase(testKey);
 
     const mutation = `
@@ -344,28 +435,24 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
-      issueId: test.issueId
-    };
-
-    await this.graphqlRequest<{ deleteTest: string }>(mutation, variables);
+    await this.graphqlRequest<{ deleteTest: string }>(mutation, { issueId: test.issueId });
   }
 
   /**
    * Get test cases for a project using GraphQL
    */
-  async getTestCasesByProject(projectKey: string, maxResults: number = 50): Promise<any> {
-    const jql = `project = '${projectKey}'`;
-    return this.searchTestCases(jql, maxResults);
+  async getTestCasesByProject(projectKey: string, maxResults: number = 50, start: number = 0): Promise<any> {
+    assertProjectKey(projectKey);
+    return this.searchTestCases(`project = '${projectKey}'`, maxResults, start);
   }
 
   /**
    * Search test cases using JQL and GraphQL
    */
-  async searchTestCases(jql: string, maxResults: number = 50): Promise<any> {
+  async searchTestCases(jql: string, maxResults: number = 50, start: number = 0): Promise<any> {
     const query = `
-      query SearchTests($jql: String!, $limit: Int!) {
-        getTests(jql: $jql, limit: $limit) {
+      query SearchTests($jql: String!, $limit: Int!, $start: Int) {
+        getTests(jql: $jql, limit: $limit, start: $start) {
           total
           start
           limit
@@ -382,12 +469,11 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
+    const result = await this.graphqlRequest<{ getTests: any }>(query, {
       jql,
-      limit: maxResults
-    };
-
-    const result = await this.graphqlRequest<{ getTests: any }>(query, variables);
+      limit: clampLimit(maxResults),
+      start: clampStart(start)
+    });
     return result.getTests;
   }
 
@@ -399,6 +485,7 @@ export class XrayClient {
    * Create a new test execution using GraphQL mutation
    */
   async createTestExecution(testExecution: TestExecution): Promise<TestExecutionResponse> {
+    assertProjectKey(testExecution.projectKey);
     const mutation = `
       mutation CreateTestExecution($jira: JSON!, $testIssueIds: [String], $testEnvironments: [String]) {
         createTestExecution(jira: $jira, testIssueIds: $testIssueIds, testEnvironments: $testEnvironments) {
@@ -445,7 +532,7 @@ export class XrayClient {
     };
 
     if (testExecution.testIssueIds && testExecution.testIssueIds.length > 0) {
-      variables.testIssueIds = testExecution.testIssueIds;
+      variables.testIssueIds = await this.resolveTestIssueIds(testExecution.testIssueIds);
     }
 
     if (testExecution.testEnvironments && testExecution.testEnvironments.length > 0) {
@@ -462,11 +549,11 @@ export class XrayClient {
   }
 
   /**
-   * Get a test execution by key using GraphQL
+   * Get a test execution by key using GraphQL, with all its test runs
+   * (paginated beyond the first 100).
    */
   async getTestExecution(testExecutionKey: string): Promise<any> {
-    const query = `
-      query GetTestExecution($jql: String!, $limit: Int!) {
+    const execution = await this.getByKey('GetTestExecution', `
         getTestExecutions(jql: $jql, limit: $limit) {
           total
           results {
@@ -474,55 +561,45 @@ export class XrayClient {
             projectId
             jira(fields: ["key", "summary", "description", "status"])
             testRuns(limit: 100) {
-              results {
-                id
-                status {
-                  name
-                  description
-                }
-                test {
-                  issueId
-                  jira(fields: ["key", "summary"])
-                }
-                startedOn
-                finishedOn
-                executedBy
-              }
+              total
+              results {${TEST_RUN_FIELDS}}
+            }
+          }
+        }`, testExecutionKey, 'test execution');
+
+    const runs = execution.testRuns;
+    while (runs.results.length < runs.total) {
+      const page = await this.graphqlRequest<{ getTestExecution: any }>(`
+        query GetTestExecutionRuns($issueId: String!, $start: Int!) {
+          getTestExecution(issueId: $issueId) {
+            testRuns(limit: 100, start: $start) {
+              results {${TEST_RUN_FIELDS}}
             }
           }
         }
-      }
-    `;
-
-    const variables = {
-      jql: `key = '${testExecutionKey}'`,
-      limit: 1
-    };
-
-    const result = await this.graphqlRequest<{ getTestExecutions: any }>(query, variables);
-
-    if (result.getTestExecutions.total === 0) {
-      throw new Error(`Test execution ${testExecutionKey} not found`);
+      `, { issueId: execution.issueId, start: runs.results.length });
+      const more = page.getTestExecution.testRuns.results;
+      if (more.length === 0) break;
+      runs.results.push(...more);
     }
-
-    return result.getTestExecutions.results[0];
+    return execution;
   }
 
   /**
    * Get test executions for a project using GraphQL
    */
-  async getTestExecutionsByProject(projectKey: string, maxResults: number = 50): Promise<any> {
-    const jql = `project = '${projectKey}'`;
-    return this.searchTestExecutions(jql, maxResults);
+  async getTestExecutionsByProject(projectKey: string, maxResults: number = 50, start: number = 0): Promise<any> {
+    assertProjectKey(projectKey);
+    return this.searchTestExecutions(`project = '${projectKey}'`, maxResults, start);
   }
 
   /**
    * Search test executions using JQL and GraphQL
    */
-  async searchTestExecutions(jql: string, maxResults: number = 50): Promise<any> {
+  async searchTestExecutions(jql: string, maxResults: number = 50, start: number = 0): Promise<any> {
     const query = `
-      query SearchTestExecutions($jql: String!, $limit: Int!) {
-        getTestExecutions(jql: $jql, limit: $limit) {
+      query SearchTestExecutions($jql: String!, $limit: Int!, $start: Int) {
+        getTestExecutions(jql: $jql, limit: $limit, start: $start) {
           total
           start
           limit
@@ -549,31 +626,58 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
+    const result = await this.graphqlRequest<{ getTestExecutions: any }>(query, {
       jql,
-      limit: maxResults
-    };
-
-    const result = await this.graphqlRequest<{ getTestExecutions: any }>(query, variables);
+      limit: clampLimit(maxResults),
+      start: clampStart(start)
+    });
     return result.getTestExecutions;
   }
 
   /**
-   * Update the status of a test run using GraphQL mutation
+   * List the test run statuses configured on the Xray instance.
+   */
+  async getTestRunStatuses(): Promise<Array<{ name: string; description?: string; final: boolean }>> {
+    const result = await this.graphqlRequest<{ getStatuses: any[] }>(`
+      query GetStatuses {
+        getStatuses {
+          name
+          description
+          final
+        }
+      }
+    `);
+    this.statusNames = new Set(result.getStatuses.map((s) => s.name));
+    return result.getStatuses;
+  }
+
+  /**
+   * Update the status of a test run using GraphQL mutation.
+   * The status is checked against the statuses configured on the instance.
    */
   async updateTestRunStatus(testRunId: string, status: TestRunStatus): Promise<string> {
+    if (typeof testRunId !== 'string' || testRunId.trim() === '') {
+      throw new Error('testRunId is required');
+    }
+    if (!this.statusNames) {
+      await this.getTestRunStatuses();
+    }
+    if (!this.statusNames!.has(status)) {
+      throw new Error(
+        `Unknown test run status ${JSON.stringify(status)}. Allowed: ${[...this.statusNames!].join(', ')}`
+      );
+    }
+
     const mutation = `
       mutation UpdateTestRunStatus($id: String!, $status: String!) {
         updateTestRunStatus(id: $id, status: $status)
       }
     `;
 
-    const variables = {
+    const result = await this.graphqlRequest<{ updateTestRunStatus: string }>(mutation, {
       id: testRunId,
       status
-    };
-
-    const result = await this.graphqlRequest<{ updateTestRunStatus: string }>(mutation, variables);
+    });
     return result.updateTestRunStatus;
   }
 
@@ -585,6 +689,7 @@ export class XrayClient {
    * Create a new test plan using GraphQL mutation
    */
   async createTestPlan(testPlan: TestPlan): Promise<TestPlanResponse> {
+    assertProjectKey(testPlan.projectKey);
     const mutation = `
       mutation CreateTestPlan($jira: JSON!, $testIssueIds: [String]) {
         createTestPlan(jira: $jira, testIssueIds: $testIssueIds) {
@@ -624,7 +729,7 @@ export class XrayClient {
     };
 
     if (testPlan.testIssueIds && testPlan.testIssueIds.length > 0) {
-      variables.testIssueIds = testPlan.testIssueIds;
+      variables.testIssueIds = await this.resolveTestIssueIds(testPlan.testIssueIds);
     }
 
     const result = await this.graphqlRequest<{ createTestPlan: any }>(mutation, variables);
@@ -637,11 +742,10 @@ export class XrayClient {
   }
 
   /**
-   * Get a test plan by key using GraphQL
+   * Get a test plan by key using GraphQL (first 100 tests, with total)
    */
   async getTestPlan(testPlanKey: string): Promise<any> {
-    const query = `
-      query GetTestPlan($jql: String!, $limit: Int!) {
+    return this.getByKey('GetTestPlan', `
         getTestPlans(jql: $jql, limit: $limit) {
           total
           results {
@@ -660,31 +764,16 @@ export class XrayClient {
               }
             }
           }
-        }
-      }
-    `;
-
-    const variables = {
-      jql: `key = '${testPlanKey}'`,
-      limit: 1
-    };
-
-    const result = await this.graphqlRequest<{ getTestPlans: any }>(query, variables);
-
-    if (result.getTestPlans.total === 0) {
-      throw new Error(`Test plan ${testPlanKey} not found`);
-    }
-
-    return result.getTestPlans.results[0];
+        }`, testPlanKey, 'test plan');
   }
 
   /**
    * Search test plans using JQL and GraphQL
    */
-  async searchTestPlans(jql: string, maxResults: number = 50): Promise<any> {
+  async searchTestPlans(jql: string, maxResults: number = 50, start: number = 0): Promise<any> {
     const query = `
-      query SearchTestPlans($jql: String!, $limit: Int!) {
-        getTestPlans(jql: $jql, limit: $limit) {
+      query SearchTestPlans($jql: String!, $limit: Int!, $start: Int) {
+        getTestPlans(jql: $jql, limit: $limit, start: $start) {
           total
           start
           limit
@@ -704,27 +793,26 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
+    const result = await this.graphqlRequest<{ getTestPlans: any }>(query, {
       jql,
-      limit: maxResults
-    };
-
-    const result = await this.graphqlRequest<{ getTestPlans: any }>(query, variables);
+      limit: clampLimit(maxResults),
+      start: clampStart(start)
+    });
     return result.getTestPlans;
   }
 
   /**
    * Get test plans for a project using GraphQL
    */
-  async getTestPlansByProject(projectKey: string, maxResults: number = 50): Promise<any> {
-    const jql = `project = '${projectKey}'`;
-    return this.searchTestPlans(jql, maxResults);
+  async getTestPlansByProject(projectKey: string, maxResults: number = 50, start: number = 0): Promise<any> {
+    assertProjectKey(projectKey);
+    return this.searchTestPlans(`project = '${projectKey}'`, maxResults, start);
   }
 
   /**
    * Add tests to a test plan using GraphQL mutation
    */
-  async addTestsToTestPlan(testPlanIssueId: string, testIssueIds: string[]): Promise<any> {
+  async addTestsToTestPlan(testPlanRef: string, testRefs: string[]): Promise<any> {
     const mutation = `
       mutation AddTestsToTestPlan($issueId: String!, $testIssueIds: [String]!) {
         addTestsToTestPlan(issueId: $issueId, testIssueIds: $testIssueIds) {
@@ -734,34 +822,27 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
-      issueId: testPlanIssueId,
-      testIssueIds
-    };
-
-    const result = await this.graphqlRequest<{ addTestsToTestPlan: any }>(mutation, variables);
+    const result = await this.graphqlRequest<{ addTestsToTestPlan: any }>(mutation, {
+      issueId: await this.resolveIssueId(testPlanRef, 'plan'),
+      testIssueIds: await this.resolveTestIssueIds(testRefs)
+    });
     return result.addTestsToTestPlan;
   }
 
   /**
-   * Remove tests from a test plan using GraphQL mutation
+   * Remove tests from a test plan using GraphQL mutation (returns a status message)
    */
-  async removeTestsFromTestPlan(testPlanIssueId: string, testIssueIds: string[]): Promise<any> {
+  async removeTestsFromTestPlan(testPlanRef: string, testRefs: string[]): Promise<string> {
     const mutation = `
       mutation RemoveTestsFromTestPlan($issueId: String!, $testIssueIds: [String]!) {
-        removeTestsFromTestPlan(issueId: $issueId, testIssueIds: $testIssueIds) {
-          removedTests
-          warning
-        }
+        removeTestsFromTestPlan(issueId: $issueId, testIssueIds: $testIssueIds)
       }
     `;
 
-    const variables = {
-      issueId: testPlanIssueId,
-      testIssueIds
-    };
-
-    const result = await this.graphqlRequest<{ removeTestsFromTestPlan: any }>(mutation, variables);
+    const result = await this.graphqlRequest<{ removeTestsFromTestPlan: string }>(mutation, {
+      issueId: await this.resolveIssueId(testPlanRef, 'plan'),
+      testIssueIds: await this.resolveTestIssueIds(testRefs)
+    });
     return result.removeTestsFromTestPlan;
   }
 
@@ -773,6 +854,7 @@ export class XrayClient {
    * Create a new test set using GraphQL mutation
    */
   async createTestSet(testSet: TestSet): Promise<TestSetResponse> {
+    assertProjectKey(testSet.projectKey);
     const mutation = `
       mutation CreateTestSet($jira: JSON!, $testIssueIds: [String]) {
         createTestSet(jira: $jira, testIssueIds: $testIssueIds) {
@@ -812,7 +894,7 @@ export class XrayClient {
     };
 
     if (testSet.testIssueIds && testSet.testIssueIds.length > 0) {
-      variables.testIssueIds = testSet.testIssueIds;
+      variables.testIssueIds = await this.resolveTestIssueIds(testSet.testIssueIds);
     }
 
     const result = await this.graphqlRequest<{ createTestSet: any }>(mutation, variables);
@@ -825,11 +907,10 @@ export class XrayClient {
   }
 
   /**
-   * Get a test set by key using GraphQL
+   * Get a test set by key using GraphQL (first 100 tests, with total)
    */
   async getTestSet(testSetKey: string): Promise<any> {
-    const query = `
-      query GetTestSet($jql: String!, $limit: Int!) {
+    return this.getByKey('GetTestSet', `
         getTestSets(jql: $jql, limit: $limit) {
           total
           results {
@@ -848,31 +929,16 @@ export class XrayClient {
               }
             }
           }
-        }
-      }
-    `;
-
-    const variables = {
-      jql: `key = '${testSetKey}'`,
-      limit: 1
-    };
-
-    const result = await this.graphqlRequest<{ getTestSets: any }>(query, variables);
-
-    if (result.getTestSets.total === 0) {
-      throw new Error(`Test set ${testSetKey} not found`);
-    }
-
-    return result.getTestSets.results[0];
+        }`, testSetKey, 'test set');
   }
 
   /**
    * Search test sets using JQL and GraphQL
    */
-  async searchTestSets(jql: string, maxResults: number = 50): Promise<any> {
+  async searchTestSets(jql: string, maxResults: number = 50, start: number = 0): Promise<any> {
     const query = `
-      query SearchTestSets($jql: String!, $limit: Int!) {
-        getTestSets(jql: $jql, limit: $limit) {
+      query SearchTestSets($jql: String!, $limit: Int!, $start: Int) {
+        getTestSets(jql: $jql, limit: $limit, start: $start) {
           total
           start
           limit
@@ -892,27 +958,26 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
+    const result = await this.graphqlRequest<{ getTestSets: any }>(query, {
       jql,
-      limit: maxResults
-    };
-
-    const result = await this.graphqlRequest<{ getTestSets: any }>(query, variables);
+      limit: clampLimit(maxResults),
+      start: clampStart(start)
+    });
     return result.getTestSets;
   }
 
   /**
    * Get test sets for a project using GraphQL
    */
-  async getTestSetsByProject(projectKey: string, maxResults: number = 50): Promise<any> {
-    const jql = `project = '${projectKey}'`;
-    return this.searchTestSets(jql, maxResults);
+  async getTestSetsByProject(projectKey: string, maxResults: number = 50, start: number = 0): Promise<any> {
+    assertProjectKey(projectKey);
+    return this.searchTestSets(`project = '${projectKey}'`, maxResults, start);
   }
 
   /**
    * Add tests to a test set using GraphQL mutation
    */
-  async addTestsToTestSet(testSetIssueId: string, testIssueIds: string[]): Promise<any> {
+  async addTestsToTestSet(testSetRef: string, testRefs: string[]): Promise<any> {
     const mutation = `
       mutation AddTestsToTestSet($issueId: String!, $testIssueIds: [String]!) {
         addTestsToTestSet(issueId: $issueId, testIssueIds: $testIssueIds) {
@@ -922,34 +987,27 @@ export class XrayClient {
       }
     `;
 
-    const variables = {
-      issueId: testSetIssueId,
-      testIssueIds
-    };
-
-    const result = await this.graphqlRequest<{ addTestsToTestSet: any }>(mutation, variables);
+    const result = await this.graphqlRequest<{ addTestsToTestSet: any }>(mutation, {
+      issueId: await this.resolveIssueId(testSetRef, 'set'),
+      testIssueIds: await this.resolveTestIssueIds(testRefs)
+    });
     return result.addTestsToTestSet;
   }
 
   /**
-   * Remove tests from a test set using GraphQL mutation
+   * Remove tests from a test set using GraphQL mutation (returns a status message)
    */
-  async removeTestsFromTestSet(testSetIssueId: string, testIssueIds: string[]): Promise<any> {
+  async removeTestsFromTestSet(testSetRef: string, testRefs: string[]): Promise<string> {
     const mutation = `
       mutation RemoveTestsFromTestSet($issueId: String!, $testIssueIds: [String]!) {
-        removeTestsFromTestSet(issueId: $issueId, testIssueIds: $testIssueIds) {
-          removedTests
-          warning
-        }
+        removeTestsFromTestSet(issueId: $issueId, testIssueIds: $testIssueIds)
       }
     `;
 
-    const variables = {
-      issueId: testSetIssueId,
-      testIssueIds
-    };
-
-    const result = await this.graphqlRequest<{ removeTestsFromTestSet: any }>(mutation, variables);
+    const result = await this.graphqlRequest<{ removeTestsFromTestSet: string }>(mutation, {
+      issueId: await this.resolveIssueId(testSetRef, 'set'),
+      testIssueIds: await this.resolveTestIssueIds(testRefs)
+    });
     return result.removeTestsFromTestSet;
   }
 }

@@ -6,20 +6,27 @@ Model Context Protocol (MCP) server to integrate Xray Cloud APIs with Claude Cod
 
 This MCP server exposes tools to manage test cases and test executions in Xray Cloud using the official GraphQL API:
 
+Wherever a tool takes `testIssueIds`, `testPlanIssueId` or `testSetIssueId`, it accepts either Jira keys
+(`PROJ-123`) or Xray issue ids (`10001`); keys are resolved to ids. Search and project tools are paginated
+(`maxResults` ≤ 100, `start`).
+
 ### Test Cases (Test Management)
 - **create_test_case**: Create a new test case (uses GraphQL mutation `createTest`)
 - **get_test_case**: Retrieve details of a specific test case (uses GraphQL query `getTests`)
-- **delete_test_case**: Delete a test case (uses GraphQL mutation `deleteTest`)
+- **delete_test_case**: Delete a test case — **disabled unless `XRAY_ENABLE_DELETE=true`**
 - **search_test_cases**: Search test cases using JQL (Jira Query Language)
-- **get_project_test_cases**: Retrieve all test cases for a project
-- **update_test_case**: ⚠️ Not directly supported - use Jira REST API to update standard fields
+- **get_project_test_cases**: Retrieve the test cases of a project
+
+Updating Jira fields of a test (summary, labels…) is not possible with Xray credentials: use the Jira MCP / REST API.
 
 ### Test Executions (Test Automation & CI/CD)
 - **create_test_execution**: Create a new test execution to run tests
-- **get_test_execution**: Retrieve details of a test execution with all test runs
+- **get_test_execution**: Retrieve details of a test execution with **all** its test runs (paginated internally)
 - **search_test_executions**: Search test executions using JQL
-- **get_project_test_executions**: Retrieve all test executions for a project
-- **update_test_run_status**: Update the status of a test run (PASS, FAIL, etc.)
+- **get_project_test_executions**: Retrieve the test executions of a project
+- **get_test_run_statuses**: List the test run statuses configured on the instance
+- **update_test_run_status**: Update the status of a test run; the status must be one returned by `get_test_run_statuses`
+  (e.g. `PASSED`, `FAILED`, `TO DO`, `BLOCKED`)
 
 ### Test Plans (Test Organization)
 - **create_test_plan**: Create a new test plan to organize tests
@@ -88,26 +95,44 @@ npm run build
 
 ### Configuration in Claude Code
 
-To use this MCP server with Claude Code, add the following configuration to your MCP configuration file (typically `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
+Each user uses **their own** Xray API key: actions in Xray are attributed to the Jira user the key belongs to.
 
-```json
-{
-  "mcpServers": {
-    "xray": {
-      "command": "node",
-      "args": ["/path/to/xray-mcp/dist/index.js"],
-      "env": {
-        "XRAY_CLIENT_ID": "your_client_id",
-        "XRAY_CLIENT_SECRET": "your_client_secret"
-      }
-    }
-  }
-}
+Keep the secrets out of `~/.claude.json` by storing them as user environment variables: the server process
+inherits Claude Code's environment, so the MCP configuration does not need to contain them.
+
+```powershell
+# Windows (once; reopen the terminal / VS Code afterwards)
+setx XRAY_CLIENT_ID "<client id>"
+setx XRAY_CLIENT_SECRET "<client secret>"
 ```
 
-**Important:** Replace:
-- `/path/to/xray-mcp` with the absolute path to the project (e.g., `/Users/manuel/repositories/xray-mcp`)
-- `your_client_id` and `your_client_secret` with your Xray Cloud credentials
+```bash
+# macOS / Linux: add to ~/.zshrc or ~/.bashrc
+export XRAY_CLIENT_ID="<client id>"
+export XRAY_CLIENT_SECRET="<client secret>"
+```
+
+Then register the server for your user (all projects):
+
+```bash
+claude mcp add xray --scope user -- node /absolute/path/to/xray-mcp/dist/index.js
+```
+
+Optional settings (below) can be added with `-e NAME=value` before `--`. Check the server with `claude mcp list`
+(or `/mcp` inside Claude Code).
+
+### Environment variables
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `XRAY_CLIENT_ID` / `XRAY_CLIENT_SECRET` | yes | — | Xray Cloud API key |
+| `XRAY_BASE_URL` | no | `https://xray.cloud.getxray.app/api/v2` | Regional endpoint, e.g. `https://eu.xray.cloud.getxray.app/api/v2` (https only) |
+| `XRAY_JIRA_BASE_URL` | no | — | Jira site URL, used to return browse links for created tests |
+| `XRAY_READ_ONLY` | no | `false` | `true` hides every tool that writes to Xray |
+| `XRAY_ENABLE_DELETE` | no | `false` | `true` exposes `delete_test_case` (ignored when read-only) |
+
+Recommended Claude Code permissions: allow the read tools, keep write tools on *ask*
+(see [SECURITY_REVIEW.md](./SECURITY_REVIEW.md)).
 
 ### Local Testing
 
