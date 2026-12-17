@@ -2,6 +2,10 @@
 
 Model Context Protocol (MCP) server to integrate Xray Cloud APIs with Claude Code and other MCP clients.
 
+> Hardened fork of [c4m3lblue-star/xray-mcp](https://github.com/c4m3lblue-star/xray-mcp)
+> (ISC License): GraphQL fixes and a security review, see [SECURITY_REVIEW.md](SECURITY_REVIEW.md)
+> and [CHANGELOG.md](CHANGELOG.md).
+
 ## Features
 
 This MCP server exposes tools to manage test cases and test executions in Xray Cloud using the official GraphQL API:

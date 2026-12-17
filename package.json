@@ -28,15 +28,15 @@
   ],
   "author": "",
   "license": "ISC",
-  "description": "Model Context Protocol (MCP) server for Xray Cloud API integration with Claude Code",
+  "description": "Model Context Protocol (MCP) server for Xray Cloud API integration with Claude Code (hardened fork of c4m3lblue-star/xray-mcp)",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nrbdigital/xray-mcp.git"
+    "url": "https://github.com/dwillems-nrb/xray-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/nrbdigital/xray-mcp/issues"
+    "url": "https://github.com/dwillems-nrb/xray-mcp/issues"
   },
-  "homepage": "https://github.com/nrbdigital/xray-mcp#readme",
+  "homepage": "https://github.com/dwillems-nrb/xray-mcp#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.1",
     "axios": "^1.12.2"
